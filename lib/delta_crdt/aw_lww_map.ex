@@ -1,5 +1,6 @@
 defmodule DeltaCrdt.AWLWWMap do
   defstruct dots: MapSet.new(),
+            dot_cloud: MapSet.new(),
             value: %{}
 
   require Logger
@@ -11,11 +12,33 @@ defmodule DeltaCrdt.AWLWWMap do
     @moduledoc false
 
     def compress(dots = %MapSet{}) do
-      Enum.reduce(dots, %{}, fn {c, i}, dots_map ->
-        Map.update(dots_map, c, i, fn
-          x when x > i -> x
-          _x -> i
+      {dots_map, _cloud} = compact(%{}, dots)
+      dots_map
+    end
+
+    def compact(dots_map, cloud) when is_map(dots_map) do
+      grouped =
+        Enum.reduce(cloud, %{}, fn {node_id, counter}, acc ->
+          Map.update(acc, node_id, [counter], &[counter | &1])
         end)
+
+      Enum.reduce(grouped, {dots_map, MapSet.new()}, fn {node_id, counters}, {dmap, rem_cloud} ->
+        cur = Map.get(dmap, node_id, 0)
+
+        {new_cur, leftover} =
+          counters
+          |> Enum.sort()
+          |> Enum.reduce({cur, []}, fn c, {acc_cur, left} ->
+            cond do
+              c <= acc_cur -> {acc_cur, left}
+              c == acc_cur + 1 -> {c, left}
+              true -> {acc_cur, [{node_id, c} | left]}
+            end
+          end)
+
+        dmap = if new_cur > cur, do: Map.put(dmap, node_id, new_cur), else: dmap
+        rem_cloud = Enum.reduce(leftover, rem_cloud, &MapSet.put(&2, &1))
+        {dmap, rem_cloud}
       end)
     end
 
@@ -49,6 +72,37 @@ defmodule DeltaCrdt.AWLWWMap do
           _x -> i
         end)
       end)
+    end
+
+    def union_context(dots1 = %MapSet{}, cloud1, dots2 = %MapSet{}, cloud2) do
+      {MapSet.union(dots1, dots2), MapSet.union(cloud1, cloud2)}
+    end
+
+    def union_context(dots1 = %MapSet{}, cloud1, dots2, cloud2) when is_map(dots2) do
+      union_context(dots2, cloud2, dots1, cloud1)
+    end
+
+    def union_context(dots1, cloud1, dots2 = %MapSet{}, cloud2) when is_map(dots1) do
+      compact(dots1, MapSet.union(cloud1, MapSet.union(dots2, cloud2)))
+    end
+
+    def union_context(dots1, cloud1, dots2, cloud2) when is_map(dots1) and is_map(dots2) do
+      merged = union(dots1, dots2)
+      compact(merged, MapSet.union(cloud1, cloud2))
+    end
+
+    def difference_context(dots1, dots2 = %MapSet{}, cloud2) do
+      Enum.reject(dots1, fn dot ->
+        MapSet.member?(dots2, dot) or MapSet.member?(cloud2, dot)
+      end)
+      |> MapSet.new()
+    end
+
+    def difference_context(dots1, dots2, cloud2) when is_map(dots2) do
+      Enum.reject(dots1, fn dot ->
+        member?(dots2, dot) or MapSet.member?(cloud2, dot)
+      end)
+      |> MapSet.new()
     end
 
     def difference(dots1 = %MapSet{}, dots2 = %MapSet{}) do
@@ -113,7 +167,8 @@ defmodule DeltaCrdt.AWLWWMap do
 
   @doc false
   def compress_dots(state) do
-    %{state | dots: Dots.compress(state.dots)}
+    {dots_map, cloud} = Dots.compact(%{}, MapSet.union(state.dots, Map.get(state, :dot_cloud, MapSet.new())))
+    %{state | dots: dots_map, dot_cloud: cloud}
   end
 
   defp aw_set_add(i, el, {aw_set, c}) do
@@ -160,10 +215,13 @@ defmodule DeltaCrdt.AWLWWMap do
 
   @doc false
   def join(delta1, delta2, keys) do
-    new_dots = Dots.union(delta1.dots, delta2.dots)
+    c1 = Map.get(delta1, :dot_cloud, MapSet.new())
+    c2 = Map.get(delta2, :dot_cloud, MapSet.new())
+    {new_dots, new_cloud} = Dots.union_context(delta1.dots, c1, delta2.dots, c2)
 
     join_or_maps(delta1, delta2, [:join_or_maps, :join_dot_sets], keys)
     |> Map.put(:dots, new_dots)
+    |> Map.put(:dot_cloud, new_cloud)
   end
 
   @doc false
@@ -202,15 +260,17 @@ defmodule DeltaCrdt.AWLWWMap do
   end
 
   @doc false
-  def join_dot_sets(%{value: s1, dots: c1}, %{value: s2, dots: c2}, [], _keys) do
+  def join_dot_sets(%{value: s1, dots: c1} = d1, %{value: s2, dots: c2} = d2, [], _keys) do
     s1 = MapSet.new(s1)
     s2 = MapSet.new(s2)
+    cloud1 = Map.get(d1, :dot_cloud, MapSet.new())
+    cloud2 = Map.get(d2, :dot_cloud, MapSet.new())
 
     new_s =
       [
         MapSet.intersection(s1, s2),
-        Dots.difference(s1, c2),
-        Dots.difference(s2, c1)
+        Dots.difference_context(s1, c2, cloud2),
+        Dots.difference_context(s2, c1, cloud1)
       ]
       |> Enum.reduce(&MapSet.union/2)
 

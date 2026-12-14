@@ -28,7 +28,7 @@ defmodule DeltaCrdt.CausalCrdt do
             prune_dots_after: :infinity,
             unreferenced_since: %{}
 
-  defmodule(Diff, do: defstruct(continuation: nil, dots: nil, originator: nil, from: nil, to: nil))
+  defmodule(Diff, do: defstruct(continuation: nil, dots: nil, dot_cloud: MapSet.new(), originator: nil, from: nil, to: nil, truncated: false))
 
   defmacrop strip_continue(tuple) do
     if System.otp_release() |> String.to_integer() > 20 do
@@ -91,6 +91,11 @@ defmodule DeltaCrdt.CausalCrdt do
     {:noreply, new_state}
   end
 
+  def handle_info({:diff, diff, keys, :truncated}, state) do
+    new_state = update_state_with_delta(state, diff, keys, merge_dots?: false)
+    {:noreply, new_state}
+  end
+
   def handle_info({:diff, diff}, state) do
     diff = reverse_diff(diff)
 
@@ -98,14 +103,18 @@ defmodule DeltaCrdt.CausalCrdt do
 
     case MerkleMap.continue_partial_diff(diff.continuation, new_merkle_map, 8) do
       {:continue, continuation} ->
-        %Diff{diff | continuation: truncate(continuation, state.max_sync_size)}
+        {truncated_cont, did_truncate} = truncate(continuation, state.max_sync_size)
+
+        %Diff{diff | continuation: truncated_cont, truncated: diff.truncated or did_truncate}
         |> send_diff_continue()
 
       {:ok, []} ->
         ack_diff(diff)
 
       {:ok, keys} ->
-        send_diff(diff, truncate(keys, state.max_sync_size), state)
+        {truncated_keys, did_truncate} = truncate(keys, state.max_sync_size)
+        diff = %Diff{diff | truncated: diff.truncated or did_truncate}
+        send_diff(diff, truncated_keys, state)
         ack_diff(diff)
     end
 
@@ -114,14 +123,21 @@ defmodule DeltaCrdt.CausalCrdt do
 
   def handle_info({:get_diff, diff, keys}, state) do
     diff = reverse_diff(diff)
+    payload = %{state.crdt_state | dots: diff.dots, dot_cloud: diff.dot_cloud, value: Map.take(state.crdt_state.value, keys)}
 
-    send(
-      diff.to,
-      {:diff,
-       %{state.crdt_state | dots: diff.dots, value: Map.take(state.crdt_state.value, keys)}, keys}
-    )
+    if diff.truncated do
+      send(diff.to, {:diff, payload, keys, :truncated})
+    else
+      send(diff.to, {:diff, payload, keys})
+    end
 
     ack_diff(diff)
+    {:noreply, state}
+  end
+
+  def handle_info({:get_peer_diff, to, keys}, state) do
+    payload = %{state.crdt_state | value: Map.take(state.crdt_state.value, keys)}
+    send(to, {:diff, payload, keys, :truncated})
     {:noreply, state}
   end
 
@@ -220,14 +236,16 @@ defmodule DeltaCrdt.CausalCrdt do
     sync_interval_or_state_to_all(state)
   end
 
-  defp truncate(list, :infinite), do: list
+  defp truncate(list, :infinite), do: {list, false}
 
   defp truncate(list, size) when is_list(list) and is_integer(size) do
-    Enum.take(list, size)
+    truncated = Enum.take(list, size)
+    {truncated, length(truncated) < length(list)}
   end
 
   defp truncate(diff, size) when is_integer(size) do
-    MerkleMap.truncate_diff(diff, size)
+    truncated = MerkleMap.truncate_diff(diff, size)
+    {truncated, truncated != diff}
   end
 
   defp read_from_storage(%{storage_module: nil} = state) do
@@ -274,6 +292,7 @@ defmodule DeltaCrdt.CausalCrdt do
     diff = %Diff{
       continuation: continuation,
       dots: state.crdt_state.dots,
+      dot_cloud: Map.get(state.crdt_state, :dot_cloud, MapSet.new()),
       from: self(),
       originator: self()
     }
@@ -327,9 +346,16 @@ defmodule DeltaCrdt.CausalCrdt do
           now - since >= state.prune_dots_after,
           do: node_id
 
+    expired_set = MapSet.new(expired)
+    new_cloud =
+      crdt_state
+      |> Map.get(:dot_cloud, MapSet.new())
+      |> Enum.reject(fn {node_id, _} -> MapSet.member?(expired_set, node_id) end)
+      |> MapSet.new()
+
     %{
       state
-      | crdt_state: %{crdt_state | dots: Map.drop(dots, expired)},
+      | crdt_state: %{crdt_state | dots: Map.drop(dots, expired), dot_cloud: new_cloud},
         unreferenced_since: Map.drop(unreferenced_since, expired)
     }
   end
@@ -369,14 +395,21 @@ defmodule DeltaCrdt.CausalCrdt do
 
   defp send_diff(diff, keys, state) do
     if diff.originator == diff.to do
+      if diff.truncated do
+        peer_payload = %{state.crdt_state | value: Map.take(state.crdt_state.value, keys)}
+        send(diff.to, {:diff, peer_payload, keys, :truncated})
+      end
+
       send(diff.to, {:get_diff, diff, keys})
     else
-      send(
-        diff.to,
-        {:diff,
-         %{state.crdt_state | dots: diff.dots, value: Map.take(state.crdt_state.value, keys)},
-         keys}
-      )
+      payload = %{state.crdt_state | dots: diff.dots, dot_cloud: diff.dot_cloud, value: Map.take(state.crdt_state.value, keys)}
+
+      if diff.truncated do
+        send(diff.to, {:diff, payload, keys, :truncated})
+        send(diff.to, {:get_peer_diff, self(), keys})
+      else
+        send(diff.to, {:diff, payload, keys})
+      end
     end
   end
 
@@ -426,8 +459,15 @@ defmodule DeltaCrdt.CausalCrdt do
     end
   end
 
-  defp update_state_with_delta(state, delta, keys) do
-    new_crdt_state = state.crdt_module.join(state.crdt_state, delta, keys)
+  defp update_state_with_delta(state, delta, keys, opts \\ []) do
+    joined = state.crdt_module.join(state.crdt_state, delta, keys)
+
+    new_crdt_state =
+      if Keyword.get(opts, :merge_dots?, true) do
+        joined
+      else
+        %{joined | dots: state.crdt_state.dots, dot_cloud: Map.get(state.crdt_state, :dot_cloud, MapSet.new())}
+      end
 
     new_state = Map.put(state, :crdt_state, new_crdt_state)
 
