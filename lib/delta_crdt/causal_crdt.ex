@@ -298,7 +298,7 @@ defmodule DeltaCrdt.CausalCrdt do
           end
         end)
       end)
-      |> Enum.filter(&match?({_, 0}, &1))
+      |> Enum.reject(&match?({_, 0}, &1))
       |> Map.new()
 
     Map.put(state, :outstanding_syncs, new_outstanding_syncs)
